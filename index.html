@@ -88,6 +88,10 @@
   .inventory-cell-summary .cell-balance.under{color:#1d4ed8}
   .inventory-cell-summary .cell-balance.exact{color:#15803d}
   .inventory-cell-summary .cell-balance.over{color:#b91c1c}
+  .best-result-notice{margin-top:10px;padding:10px 12px;border:1px solid #dbe3ef;border-radius:10px;background:#f8fafc;color:#475569;font-size:13px;line-height:1.6}
+  .best-result-notice.good{border-color:#bbf7d0;background:#f0fdf4;color:#166534}
+  .best-result-notice.warn{border-color:#fed7aa;background:#fff7ed;color:#9a3412}
+  .best-result-notice.neutral{border-color:#dbeafe;background:#eff6ff;color:#1d4ed8}
   @media (min-width:601px){
     .table-scroll table,.table-scroll thead,.table-scroll tbody{display:block;width:100%}
     .table-scroll tr{display:grid;grid-template-columns:repeat(var(--visible-columns,5),minmax(0,1fr));width:100%}
@@ -268,10 +272,10 @@
     <div class="card inventory-card">
       <h2>3. 已有物品清单</h2>
       <div class="row">
-        <button id="renumberBtn">重新编号</button>
+        <button id="renumberBtn">按格数/品质重新编号</button>
         <button id="clearInventoryBtn" class="danger">清空清单</button>
       </div>
-      <div class="hint">每个条目代表一个实际拥有的物品。三格物品是否“自身因相邻受加成”在这里逐个开关。还可填写“邻接优先级”：1 为最高，数字越小越优先；留空则按默认规则计算。</div>
+      <div class="hint">每个条目代表一个实际拥有的物品。三格物品是否“自身因相邻受加成”在这里逐个开关。还可填写“邻接优先级”：1 为最高，数字越小越优先；留空则按默认规则计算。重新编号时先按占用格数从小到大排序，同格数再按品质红 ＞ 金 ＞ 紫 ＞ 蓝 ＞ 绿排序。</div>
       <div class="column-options"><strong>显示列</strong><label><input type="checkbox" data-column-toggle="value"><span>属性值</span></label><label><input type="checkbox" data-column-toggle="bonus-rate"><span>加成率</span></label></div>
       <div class="table-scroll inventory-scroll" aria-label="已有物品清单">
         <table id="inventoryTable">
@@ -400,7 +404,10 @@
             <div class="stat">已用格子<b id="statArea">-</b></div>
             <div class="stat">已放物品<b id="statItems">-</b></div>
             <div class="stat">搜索节点<b id="statNodes">-</b></div>
+            <div class="stat">已保留最佳<b id="statBestScore">-</b></div>
+            <div class="stat">本次计算<b id="statRunScore">-</b></div>
           </div>
+          <div id="bestResultNotice" class="best-result-notice neutral">尚无已保留的最佳方案。完成一次计算后会自动保留同一配置下评价最高的方案。</div>
           <h3>状态</h3>
           <pre id="statusBox">尚未计算。</pre>
         </div>
@@ -418,6 +425,7 @@
         <li>单格物品的加成率表示：它会给每个相邻物品提供“该相邻物品基础属性 × 单格加成率”的加成。</li>
         <li>绿、蓝、紫、金品质的四格物品以及红色五格物品：每相邻一个不同物品，就给自身增加“自身基础属性 × 加成率”的加成；红色四格默认加成率为0；所有红装均可自定义加成率，红色四格填写大于0的值后按自定义自身加成计算。</li>
         <li>开启“自身受加成”的红色三格物品按自身邻接规则计算；未开启的三格物品不因相邻物品给自身加成。</li>
+        <li>同一背包与物品配置下，多次计算会自动保留评价最高的方案；若新结果更差，会提示差距并继续显示此前最佳方案。</li>
       </ol>
       <p class="hint">品质基础属性按物品格数区分：单格 2/4/8/16（无红），两格 3/6/12/24（无红），三格 4/8/16/32/32，四格 5/10/20/40/56，五格仅红色 64。重点邻接与总邻接均按“相邻的不同物品”计算，同一对物品即使接触多条边也只计一次。求解比较顺序为：完整装入、实际总属性、手动邻接优先级、默认邻接优先级、总邻接数量。默认层级为红色五格、金色四格、开启自身加成的红色三格、紫/蓝/绿色四格。红色四格默认加成率为0且不进入默认重点邻接层级；填写自定义加成率后会参与实际总属性计算，如需优先获得邻居可另设手动邻接优先级。</p>
     </div>
@@ -435,6 +443,7 @@ const QUALITY_OPTIONS = [
   {id:'red', name:'红'}
 ];
 const QUALITY_MAP = Object.fromEntries(QUALITY_OPTIONS.map(q=>[q.id,q]));
+const QUALITY_SORT_RANK = {red:5, gold:4, purple:3, blue:2, green:1};
 // 摆放结果只按品质着色，同品质物品依靠序号与外轮廓区分。
 const QUALITY_DISPLAY_STYLES = {
   green:  {fill:'#DDF3D8', border:'#3F7D44', text:'#173A1B'},
@@ -470,6 +479,8 @@ let itemDefs = [];
 let inventory = [];
 let nextItemNo = 1;
 let lastResult = null;
+let retainedBestRecord = null;
+const RETAINED_BEST_STORAGE_KEY = 'bagSolverRetainedBestV1';
 let solverWorker = null;
 let solverWorkers = [];
 let solverStatusTimer = null;
@@ -1035,6 +1046,18 @@ function addToInventory(defIndex, count){
 }
 
 function renumberInventory(){
+  inventory = inventory
+    .map((item, originalIndex)=>({item, originalIndex}))
+    .sort((a,b)=>{
+      const areaA = Array.isArray(a.item.cells) ? a.item.cells.length : 0;
+      const areaB = Array.isArray(b.item.cells) ? b.item.cells.length : 0;
+      if(areaA !== areaB) return areaA - areaB;
+      const qualityA = QUALITY_SORT_RANK[a.item.quality] || 0;
+      const qualityB = QUALITY_SORT_RANK[b.item.quality] || 0;
+      if(qualityA !== qualityB) return qualityB - qualityA;
+      return a.originalIndex - b.originalIndex;
+    })
+    .map(entry=>entry.item);
   inventory.forEach((it, idx)=>{ it.no = idx + 1; });
   nextItemNo = inventory.length + 1;
   renderInventoryTable();
@@ -3994,6 +4017,118 @@ function compareSolverBest(a,b){
   return 0;
 }
 
+function buildProblemSignature(){
+  return JSON.stringify({
+    version:1,
+    W,H,active,
+    allowRotate:document.getElementById('allowRotate').checked,
+    allowMirror:document.getElementById('allowMirror').checked,
+    useAdjacencyBonus:document.getElementById('useAdjacencyBonus').checked,
+    inventory:inventory.map(item=>({
+      uid:String(item.uid ?? ''),
+      no:Number(item.no) || 0,
+      typeId:String(item.typeId ?? ''),
+      name:String(item.name ?? ''),
+      cells:normalizeCells(item.cells || []),
+      quality:item.quality || 'green',
+      value:Number(item.value) || 0,
+      bonusRate:Number(item.bonusRate) || 0,
+      threeSelfBonus:!!item.threeSelfBonus,
+      customPriority:item.customPriority === null || item.customPriority === undefined ? null : Number(item.customPriority)
+    }))
+  });
+}
+
+function getRetainedBestRecord(signature){
+  if(retainedBestRecord && retainedBestRecord.signature === signature && retainedBestRecord.result?.best) return retainedBestRecord;
+  try{
+    const raw = localStorage.getItem(RETAINED_BEST_STORAGE_KEY);
+    if(!raw) return null;
+    const parsed = JSON.parse(raw);
+    if(parsed?.signature !== signature || !parsed?.result?.best) return null;
+    retainedBestRecord = parsed;
+    return parsed;
+  }catch(error){
+    console.warn('读取已保留最佳方案失败：', error);
+    return null;
+  }
+}
+
+function saveRetainedBestRecord(record){
+  retainedBestRecord = record;
+  try{
+    localStorage.setItem(RETAINED_BEST_STORAGE_KEY, JSON.stringify(record));
+  }catch(error){
+    console.warn('保存最佳方案到浏览器本地存储失败：', error);
+  }
+}
+
+function compareNoticeVectors(a=[],b=[]){
+  const n=Math.max(a.length,b.length);
+  for(let i=0;i<n;i++){
+    const av=Number(a[i])||0, bv=Number(b[i])||0;
+    if(av!==bv) return av>bv?1:-1;
+  }
+  return 0;
+}
+
+function describeSolutionDifference(current, previous){
+  if(!previous) return '这是当前配置的第一份保留方案。';
+  if(!!current.complete !== !!previous.complete){
+    return current.complete ? '本次实现了完整装入，因此按现有比较规则明显优于此前未完整装入方案。' : '本次未完整装入，而此前方案可以完整装入，因此此前方案更优。';
+  }
+  const currentScore=Number(current.totalScore)||0;
+  const previousScore=Number(previous.totalScore)||0;
+  const delta=currentScore-previousScore;
+  if(Math.abs(delta)>1e-9){
+    const percent=Math.abs(previousScore)>1e-9 ? `（${delta>0?'+':''}${(delta/Math.abs(previousScore)*100).toFixed(2)}%）` : '';
+    return `实际总属性${delta>0?'提高':'降低'} ${formatNum(Math.abs(delta))}${percent}。`;
+  }
+  const manualCmp=compareNoticeVectors(current.manualPriorityVector,previous.manualPriorityVector);
+  if(manualCmp!==0) return `实际总属性相同，但本次手动邻接优先级结果${manualCmp>0?'更好':'更差'}。`;
+  const defaultCmp=compareNoticeVectors(current.defaultPriorityVector,previous.defaultPriorityVector);
+  if(defaultCmp!==0) return `实际总属性相同，但本次默认重点物品邻接结果${defaultCmp>0?'更好':'更差'}。`;
+  const adjacencyDelta=(Number(current.adjacencyCount)||0)-(Number(previous.adjacencyCount)||0);
+  if(adjacencyDelta!==0) return `前述指标相同，本次总邻接数量${adjacencyDelta>0?'更多':'更少'} ${Math.abs(adjacencyDelta)} 对。`;
+  return '两次方案按当前全部比较规则评价持平。';
+}
+
+function showRetainedBestSearchState(retainedBest){
+  const bestStat=document.getElementById('statBestScore');
+  const runStat=document.getElementById('statRunScore');
+  const notice=document.getElementById('bestResultNotice');
+  if(runStat) runStat.textContent='计算中';
+  if(bestStat) bestStat.textContent=retainedBest ? formatNum(retainedBest.totalScore) : '-';
+  if(!notice) return;
+  notice.className='best-result-notice neutral';
+  notice.textContent=retainedBest
+    ? `已载入同一配置下此前保留的最佳方案（实际总属性 ${formatNum(retainedBest.totalScore)}）。本次搜索只有找到更优方案才会替换它。`
+    : '当前配置还没有保留方案。本次计算结束后会自动保存评价最高的结果。';
+}
+
+function renderBestResultNotice(currentBest, previousBest, comparisonToPrevious, retainedBest){
+  const bestStat=document.getElementById('statBestScore');
+  const runStat=document.getElementById('statRunScore');
+  const notice=document.getElementById('bestResultNotice');
+  if(bestStat) bestStat.textContent=retainedBest ? formatNum(retainedBest.totalScore) : '-';
+  if(runStat) runStat.textContent=currentBest ? formatNum(currentBest.totalScore) : '-';
+  if(!notice || !currentBest) return;
+  const detail=describeSolutionDifference(currentBest, previousBest);
+  if(!previousBest){
+    notice.className='best-result-notice good';
+    notice.textContent=`已建立当前配置的首个最佳方案：实际总属性 ${formatNum(currentBest.totalScore)}。${detail}`;
+  }else if(comparisonToPrevious>0){
+    notice.className='best-result-notice good';
+    notice.textContent=`本次方案优于此前最佳，已刷新保留方案。${detail}`;
+  }else if(comparisonToPrevious<0){
+    notice.className='best-result-notice warn';
+    notice.textContent=`本次方案低于已保留最佳，未覆盖原方案；界面继续显示最佳方案。${detail}`;
+  }else{
+    notice.className='best-result-notice neutral';
+    notice.textContent=`本次方案与已保留最佳持平，继续保留原方案。${detail}`;
+  }
+}
+
 function solveAndRender(){
   if(solverWorker) return;
   const prepared = prepareInventoryItems();
@@ -4011,6 +4146,11 @@ function solveAndRender(){
   const parallel=document.getElementById('parallelSearch').checked;
   const workerLimit=getParallelWorkerLimit();
   const workerCount=parallel?Math.max(2,Math.min(workerLimit,Math.floor(Number(document.getElementById('workerCount').value)||2))):1;
+  const problemSignature = buildProblemSignature();
+  const retainedBeforeRun = getRetainedBestRecord(problemSignature);
+  const retainedBeforeBest = retainedBeforeRun?.result?.best || null;
+  if(retainedBeforeBest) renderResultGrid(retainedBeforeBest);
+  showRetainedBestSearchState(retainedBeforeBest);
 
   const serialItems = items.map(t=>({
     ...t,
@@ -4044,16 +4184,27 @@ ${skipped.length>0?'存在单件无法合法放置的物品，将直接搜索最
     const url=worker._blobUrl; worker.terminate(); if(url) URL.revokeObjectURL(url);
     if(completedWorkers<workerCount) return;
     const best=globalBest, meta=winningMessage;
-    lastResult = {
+    const currentResult = {
       best, nodes:totalNodes, elapsed:Math.round(performance.now()-wallStarted), stopped:meta.stopped, width:W, height:H, active:active.map(r=>r.slice()),
       inventory:inventory.map(x=>({...x,cells:cloneCells(x.cells)})),
       settings:{allowRotate:document.getElementById('allowRotate').checked,allowMirror:document.getElementById('allowMirror').checked,useAdjacencyBonus:useBonus,searchMode,parallelSearch:parallel,workerCount,optimizationOrder:['complete_loading','actual_total_score','manual_priority_neighbors','default_priority_neighbors','total_adjacency_count'],priorityTiers:SELF_PRIORITY_TIERS,manualPriorityRule:'1 is highest; blank uses default rules',assignmentStrategy:'geometry_then_item_assignment'},
       skipped:skipped.map(x=>({no:x.no,name:x.name,area:x.area,value:x.value})),manualItems,
       solverMeta:{fullPackingAttempted:meta.fullPackingAttempted,fullPackingFound:meta.fullPackingFound,fullSearchCutoff:meta.fullSearchCutoff,optimizationCutoff:meta.optimizationCutoff,fallbackCutoff:meta.fallbackCutoff,totalArea:meta.totalArea,totalBase:meta.totalBase,totalItems:meta.totalItems,fullGroupCount:meta.fullGroupCount,detailedGroupCount:meta.detailedGroupCount,assignmentStrategy:meta.assignmentStrategy,singletonDeferredCount:meta.singletonDeferredCount,assignmentChecks:meta.assignmentChecks,workerCount}
     };
+    const previousRecord=getRetainedBestRecord(problemSignature);
+    const previousBest=previousRecord?.result?.best || null;
+    const comparisonToPrevious=previousBest ? compareSolverBest(best,previousBest) : 1;
+    let retainedRecord=previousRecord;
+    if(!previousBest || comparisonToPrevious>0){
+      retainedRecord={signature:problemSignature,result:currentResult,savedAt:Date.now()};
+      saveRetainedBestRecord(retainedRecord);
+    }
+    const retainedResult=retainedRecord?.result || currentResult;
+    lastResult=retainedResult;
     solverWorkers=[]; solverWorker=null; stopSolverStatusHeartbeat(); setSolverRunning(false);
-    renderResultGrid(best);
-    renderStats(best,totalNodes,lastResult.elapsed,meta.stopped,activeCells,skipped,lastResult.solverMeta);
+    renderResultGrid(lastResult.best);
+    renderStats(lastResult.best,lastResult.nodes,lastResult.elapsed,lastResult.stopped,activeCells,lastResult.skipped || skipped,lastResult.solverMeta);
+    renderBestResultNotice(best,previousBest,comparisonToPrevious,lastResult.best);
   };
   solverWorkers.forEach((worker,workerIndex)=>{ worker.onmessage = function(ev){
     const msg = ev.data;
@@ -4062,7 +4213,11 @@ ${skipped.length>0?'存在单件无法合法放置的物品，将直接搜索最
       return;
     }
     if(msg.type === 'incumbent'){
-      if(compareSolverBest(msg.best,globalBest)>0){ globalBest=msg.best; renderResultGrid(msg.best); }
+      if(compareSolverBest(msg.best,globalBest)>0){
+        globalBest=msg.best;
+        const displayBest=retainedBeforeBest && compareSolverBest(retainedBeforeBest,msg.best)>=0 ? retainedBeforeBest : msg.best;
+        renderResultGrid(displayBest);
+      }
       updateSolverStatusFromMessage({
         ...msg,
         stage:msg.stage || (msg.best.complete?'已找到完整摆法，继续优化':'已找到更优可行方案'),
