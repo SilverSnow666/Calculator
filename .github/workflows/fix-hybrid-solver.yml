@@ -1,0 +1,46 @@
+name: Fix hybrid solver syntax
+
+on:
+  push:
+    branches:
+      - feature/hybrid-solver-v1
+
+permissions:
+  contents: write
+
+jobs:
+  fix:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feature/hybrid-solver-v1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Fix patch
+        run: python .github/scripts/fix_hybrid_newlines.py
+      - name: JavaScript syntax check
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          text=Path('index.html').read_text(encoding='utf-8')
+          js=text.rsplit('<script>',1)[1].split('</script>',1)[0]
+          Path('/tmp/calculator.js').write_text(js,encoding='utf-8')
+          assert 'function lnsImproveFromBest' in js
+          assert '\\n    function lnsImproveFromBest' not in js
+          PY
+          node --check /tmp/calculator.js
+          git diff --check
+      - name: Commit result
+        run: |
+          rm -f .github/scripts/fix_hybrid_newlines.py .github/workflows/fix-hybrid-solver.yml
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git commit -m 'fix: correct hybrid solver code generation' || exit 0
+          git push origin HEAD:feature/hybrid-solver-v1
