@@ -1,0 +1,42 @@
+name: Apply hybrid solver patch
+
+on:
+  push:
+    branches:
+      - feature/hybrid-solver-v1
+
+permissions:
+  contents: write
+
+jobs:
+  patch:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feature/hybrid-solver-v1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Apply patch
+        run: python .github/scripts/apply_hybrid_solver.py
+      - name: Basic checks
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          text=Path('index.html').read_text(encoding='utf-8')
+          assert 'function lnsImproveFromBest' in text
+          assert 'multi_cell_first_then_singleton_assignment_plus_lns_exact_repair' in text
+          assert 'LNS 局部精确修复' in text
+          print('markers ok')
+          PY
+          git diff --check
+      - name: Commit result
+        run: |
+          rm -f .github/scripts/apply_hybrid_solver.py .github/workflows/apply-hybrid-solver.yml
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git commit -m 'feat: add hybrid LNS exact-repair solver' || exit 0
+          git push origin HEAD:feature/hybrid-solver-v1
